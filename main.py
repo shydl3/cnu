@@ -5,6 +5,7 @@ import asyncio
 import json
 import os.path
 from os.path import splitext
+import sys
 
 from playwright.async_api import async_playwright
 import aiohttp
@@ -18,9 +19,10 @@ wechat_login = "http://www.cnu.cc/auth/wechat-login/%7BisLogin%7D"
 cookie_file = "auth_storage.json"
 
 desktop_path = os.path.join(os.path.expanduser('~'), 'Desktop', 'CNU')
+download_path = "./CNU_Download"
 
 async def login(p):
-    browser = await p.chromium.launch(headless=False)
+    browser = await p.chromium.launch(headless=True)
 
     if os.path.exists(cookie_file):
         context = await browser.new_context(locale="zh-CN", storage_state=cookie_file)
@@ -98,7 +100,8 @@ async def save_images_from_posts(page, post_url, title):
         print(f"❌ JSON 解码失败: {e}")
         return
 
-    save_path = os.path.join(desktop_path, title)
+    # save_path = os.path.join(desktop_path, title)
+    save_path = os.path.join(download_path, title)
     # print(save_path)
 
     if os.path.exists(save_path):
@@ -159,6 +162,7 @@ async def process_fav(page):
 async def main():
     async with async_playwright() as p:
         context, page = await login(p)
+        # sys.exit(1)
         if context and page:
             await process_fav(page)
 
