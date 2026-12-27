@@ -5,10 +5,14 @@ attrs==25.3.0
 frozenlist==1.7.0
 greenlet==3.2.3
 idna==3.10
+markdown-it-py==4.4.0
+mdurl==0.1.2
 multidict==6.6.3
 playwright==1.53.0
 propcache==0.3.2
 pyee==13.0.0
+Pygments==2.21.1
+rich==15.0.0
 setuptools==78.1.1
 typing_extensions==4.14.1
 wheel==0.45.1

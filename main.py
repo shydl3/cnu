@@ -7,6 +7,7 @@
     python main.py                                   # 默认保存到 ./CNU_Download
     python main.py --download-dir ~/Pictures/CNU     # 自定义保存目录
     python main.py --concurrency 8                   # 提高单作品内下载并发数
+    python main.py --dry-run                         # 仅预览收藏列表,不下载图片
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ import os
 import re
 import sys
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
@@ -31,8 +32,24 @@ from playwright.async_api import (
     TimeoutError as PlaywrightTimeoutError,
     async_playwright,
 )
+from rich.console import Console
+from rich.logging import RichHandler
+from rich.markup import escape
+from rich.panel import Panel
+from rich.progress import (
+    BarColumn,
+    MofNCompleteColumn,
+    Progress,
+    SpinnerColumn,
+    TaskID,
+    TextColumn,
+    TimeElapsedColumn,
+    TimeRemainingColumn,
+)
+from rich.table import Table
 
 logger = logging.getLogger("cnu")
+console = Console()
 
 # --------------------------------------------------------------------------- #
 # 常量与配置
@@ -81,6 +98,7 @@ class Stats:
     images_downloaded: int = 0
     images_skipped: int = 0
     images_failed: int = 0
+    failed_posts: list[str] = field(default_factory=list)
 
 
 # --------------------------------------------------------------------------- #
@@ -102,6 +120,11 @@ def image_extension(img_path: str) -> str:
     """提取文件扩展名(忽略查询参数),无法识别时回退为 .jpg。"""
     suffix = Path(urlparse(img_path).path).suffix.lower()
     return suffix if _KNOWN_IMAGE_EXT.fullmatch(suffix) else ".jpg"
+
+
+def truncate(text: str, width: int = 24) -> str:
+    """截断过长文本用于进度条展示(标题等用户内容需先经 escape 处理)。"""
+    return text if len(text) <= width else text[: width - 1] + "…"
 
 
 def create_http_session() -> aiohttp.ClientSession:
@@ -146,17 +169,32 @@ async def open_context(browser: Browser) -> BrowserContext:
 
 
 async def ensure_login(context: BrowserContext, page: Page) -> bool:
-    """校验登录态;无效时引导扫码,成功后持久化新 Cookie。"""
+    """校验登录态;无效时引导扫码(终端显示剩余时间倒计时),成功后持久化新 Cookie。"""
     await page.goto(MAIN_PAGE, wait_until="domcontentloaded")
 
-    if await _wait_logged_in(page, LOGIN_CHECK_TIMEOUT_MS):
+    with console.status("[cyan]正在检查登录状态…[/]"):
+        logged_in = await _wait_logged_in(page, LOGIN_CHECK_TIMEOUT_MS)
+
+    if logged_in:
         logger.info("已登录(Cookie 有效)")
         return True
 
-    logger.warning("Cookie 无效或未登录,进入扫码登录流程..")
+    logger.warning("Cookie 无效或未登录,进入扫码登录流程")
     await page.goto(WECHAT_LOGIN_URL, wait_until="domcontentloaded")
+    console.print("[bold yellow]请在弹出的浏览器窗口中使用微信扫码[/]")
 
-    if not await _wait_logged_in(page, QR_SCAN_TIMEOUT_MS):
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + QR_SCAN_TIMEOUT_MS / 1000
+    logged_in = False
+    with console.status("[cyan]等待扫码…[/]") as status:
+        while not logged_in:
+            remaining_ms = int((deadline - loop.time()) * 1000)
+            if remaining_ms <= 0:
+                break
+            status.update(f"[cyan]等待扫码…(剩余 {remaining_ms // 1000}s)[/]")
+            logged_in = await _wait_logged_in(page, min(remaining_ms, 1_000))
+
+    if not logged_in:
         logger.error("登录超时,未能完成扫码")
         return False
 
@@ -205,7 +243,7 @@ async def extract_posts(page: Page) -> list[Post]:
         title = (item.get("title") or "").strip() or "(无标题)"
         posts.append(Post(title=title, url=urljoin(SITE_BASE, href)))
 
-    logger.info("本页共有 %d 个收藏作品", len(posts))
+    logger.debug("本页共有 %d 个收藏作品", len(posts))
     return posts
 
 
@@ -301,10 +339,10 @@ async def process_post(
     post: Post,
     download_dir: Path,
     semaphore: asyncio.Semaphore,
+    progress: Progress,
+    post_task: TaskID,
 ) -> Counter:
-    """下载单个作品的全部图片(作品内并发),返回该作品的结果统计。"""
-    logger.info("开始处理: %s - %s", post.title, post.url)
-
+    """下载单个作品的全部图片(作品内并发),并实时刷新进度条;返回该作品的结果统计。"""
     img_paths = await fetch_post_images(page, post.url)
     if not img_paths:
         return Counter()
@@ -312,18 +350,22 @@ async def process_post(
     save_path = download_dir / sanitize_dirname(post.title)
     save_path.mkdir(parents=True, exist_ok=True)
 
-    results = await asyncio.gather(*(
+    progress.update(
+        post_task, description=truncate(escape(post.title)),
+        total=len(img_paths), completed=0,
+    )
+
+    counts: Counter = Counter()
+    for coro in asyncio.as_completed([
         download_one(
             session, semaphore, build_img_url(p),
             save_path / f"{idx + 1}{image_extension(p)}",
         )
         for idx, p in enumerate(img_paths)
-    ))
-    counts: Counter = Counter(results)
-    logger.info(
-        "完成: %s (下载 %d,跳过 %d,失败 %d)",
-        post.title, counts["downloaded"], counts["skipped"], counts["failed"],
-    )
+    ]):
+        counts[await coro] += 1
+        progress.update(post_task, advance=1)
+
     return counts
 
 
@@ -332,9 +374,11 @@ async def process_favorites(
     session: aiohttp.ClientSession,
     download_dir: Path,
     concurrency: int,
-) -> Stats:
-    """遍历全部收藏分页,逐个作品下载图片。"""
-    stats = Stats()
+    stats: Stats,
+    *,
+    dry_run: bool = False,
+) -> None:
+    """遍历全部收藏分页,逐个作品下载图片;dry-run 模式仅收集并展示列表。"""
     semaphore = asyncio.Semaphore(concurrency)
 
     logger.info("正在获取收藏列表..")
@@ -342,42 +386,94 @@ async def process_favorites(
     total_pages = await get_total_pages(page)
     logger.info("收藏夹共有 %d 页", total_pages)
 
-    for page_num in range(1, total_pages + 1):
-        if page_num > 1:
-            url = FAVORITES_URL.format(page=page_num)
-            logger.info("正在访问第 %d/%d 页: %s", page_num, total_pages, url)
-            await page.goto(url, wait_until="domcontentloaded")
+    all_posts: list[Post] = []
 
-        try:
-            posts = await extract_posts(page)
-        except Exception:  # noqa: BLE001 - 单页失败不应中断整个任务
-            logger.exception("解析收藏第 %d 页失败,跳过该页", page_num)
-            continue
+    progress = Progress(
+        SpinnerColumn(),
+        TextColumn("[bold]{task.description}[/]"),
+        BarColumn(bar_width=24),
+        MofNCompleteColumn(),
+        TimeElapsedColumn(),
+        TimeRemainingColumn(),
+        console=console,
+    )
+    with progress:
+        page_task = progress.add_task("收藏分页", total=total_pages)
+        post_task = progress.add_task("[dim]当前作品[/]", total=None)
 
-        for post in posts:
-            stats.posts_total += 1
-            try:
-                counts = await process_post(
-                    page, session, post, download_dir, semaphore
+        for page_num in range(1, total_pages + 1):
+            if page_num > 1:
+                await page.goto(
+                    FAVORITES_URL.format(page=page_num), wait_until="domcontentloaded"
                 )
-            except Exception:  # noqa: BLE001 - 单个作品失败不应中断整个任务
-                stats.posts_failed += 1
-                logger.exception("处理作品失败: %s", post.url)
+
+            posts: list[Post] = []
+            try:
+                posts = await extract_posts(page)
+            except Exception:  # noqa: BLE001 - 单页失败不应中断整个任务
+                logger.exception("解析收藏第 %d 页失败,跳过该页", page_num)
+                progress.advance(page_task)
                 continue
 
-            stats.images_downloaded += counts["downloaded"]
-            stats.images_skipped += counts["skipped"]
-            stats.images_failed += counts["failed"]
+            if dry_run:
+                all_posts.extend(posts)
+                progress.advance(page_task)
+                continue
 
-    return stats
+            for post in posts:
+                stats.posts_total += 1
+                try:
+                    counts = await process_post(
+                        page, session, post, download_dir, semaphore,
+                        progress, post_task,
+                    )
+                except Exception:  # noqa: BLE001 - 单个作品失败不应中断整个任务
+                    stats.posts_failed += 1
+                    stats.failed_posts.append(post.title)
+                    logger.exception("处理作品失败: %s", post.url)
+                    continue
+
+                stats.images_downloaded += counts["downloaded"]
+                stats.images_skipped += counts["skipped"]
+                stats.images_failed += counts["failed"]
+
+            progress.advance(page_task)
+
+    if dry_run:
+        render_posts_table(all_posts)
 
 
-def log_summary(stats: Stats) -> None:
-    logger.info(
-        "全部完成: 作品 %d 个 (失败 %d);图片 下载 %d / 跳过 %d / 失败 %d",
-        stats.posts_total, stats.posts_failed,
-        stats.images_downloaded, stats.images_skipped, stats.images_failed,
-    )
+def show_summary(stats: Stats, *, interrupted: bool = False) -> None:
+    """打印最终汇总;interrupted=True 时展示 Ctrl+C 中断前的部分结果。"""
+    title = "[yellow]已中断 · 部分结果[/]" if interrupted else "[green]全部完成[/]"
+    border = "yellow" if interrupted else "green"
+
+    lines = [
+        f"作品:共处理 {stats.posts_total} 个(失败 [red]{stats.posts_failed}[/])",
+        f"图片:下载 [green]{stats.images_downloaded}[/] · "
+        f"跳过 [dim]{stats.images_skipped}[/] · 失败 [red]{stats.images_failed}[/]",
+    ]
+    if stats.failed_posts:
+        shown = stats.failed_posts[:10]
+        lines.append("失败的作品:")
+        lines.extend(f"  • {escape(t)}" for t in shown)
+        if len(stats.failed_posts) > len(shown):
+            lines.append(f"  … 等共 {len(stats.failed_posts)} 个")
+
+    console.print(Panel("\n".join(lines), title=title, border_style=border))
+
+
+def render_posts_table(posts: list[Post]) -> None:
+    """dry-run 模式下展示收藏作品清单。"""
+    table = Table(title=f"收藏作品共 {len(posts)} 个", header_style="bold")
+    table.add_column("#", justify="right", style="dim")
+    table.add_column("标题", max_width=40)
+    table.add_column("链接", style="blue", overflow="ellipsis", max_width=60)
+
+    for idx, post in enumerate(posts, start=1):
+        table.add_row(str(idx), escape(post.title), escape(post.url))
+
+    console.print(table)
 
 
 # --------------------------------------------------------------------------- #
@@ -390,6 +486,8 @@ async def run(args: argparse.Namespace) -> int:
     # 扫码登录需要可见窗口:无 Cookie 时自动启用有头模式
     headful = args.headful or not COOKIE_FILE.exists()
 
+    stats = Stats()  # 在外部创建,Ctrl+C 中断时仍可展示部分结果
+
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch(headless=not headful)
         try:
@@ -401,15 +499,20 @@ async def run(args: argparse.Namespace) -> int:
 
             session = create_http_session()
             try:
-                stats = await process_favorites(
-                    page, session, download_dir, max(1, args.concurrency)
+                await process_favorites(
+                    page, session, download_dir, max(1, args.concurrency), stats,
+                    dry_run=args.dry_run,
                 )
             finally:
                 await session.close()
+        except KeyboardInterrupt:
+            show_summary(stats, interrupted=True)
+            return 130
         finally:
             await browser.close()
 
-    log_summary(stats)
+    if not args.dry_run:
+        show_summary(stats)
     return 0
 
 
@@ -426,6 +529,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="单个作品内的最大并发下载数 (默认: %(default)s)",
     )
     parser.add_argument(
+        "--dry-run", action="store_true",
+        help="仅列出收藏的作品清单,不下载任何图片",
+    )
+    parser.add_argument(
         "--headful", action="store_true", help="强制显示浏览器窗口(调试用)"
     )
     return parser.parse_args(argv)
@@ -434,13 +541,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main() -> int:
     logging.basicConfig(
         level=logging.INFO,
-        format="%(asctime)s %(levelname)-8s %(message)s",
-        datefmt="%H:%M:%S",
+        handlers=[RichHandler(console=console, rich_tracebacks=True, show_path=False)],
     )
     try:
         return asyncio.run(run(parse_args()))
     except KeyboardInterrupt:
-        logger.info("已手动中断")
+        console.print("[yellow]已手动中断[/]")
         return 130
 
 
