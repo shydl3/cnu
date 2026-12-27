@@ -1,16 +1,29 @@
-# Virtual environment
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# 虚拟环境
 .env/
 .venv/
 env/
 venv/
 playwright-env/
 
-# PyChact files
+# IDE
 .idea/
+.vscode/
 
-# OS files
+# 操作系统
 .DS_Store
+Thumbs.db
 
-# local files
+# ---- 项目本地产物 ----
+# 登录凭据,包含账号信息,严禁提交
 auth_storage.json
+# 默认图片下载目录
 CNU_Download/
+# 中断下载的半成品临时文件
+*.part

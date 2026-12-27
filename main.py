@@ -1,174 +1,448 @@
-# conda env create -f environment.yml
-# playwright install
+"""批量下载 CNU(cnu.cc)收藏夹中的作品图片。
 
+流程:用 Playwright 打开网站并复用 Cookie(失效时引导微信扫码),遍历收藏列表
+分页,进入每个作品页读取内嵌的图片 JSON,再通过 aiohttp 并发下载到本地目录。
+
+用法示例:
+    python main.py                                   # 默认保存到 ./CNU_Download
+    python main.py --download-dir ~/Pictures/CNU     # 自定义保存目录
+    python main.py --concurrency 8                   # 提高单作品内下载并发数
+"""
+
+from __future__ import annotations
+
+import argparse
 import asyncio
 import json
-import os.path
-from os.path import splitext
+import logging
+import os
+import re
 import sys
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import urljoin, urlparse
 
-from playwright.async_api import async_playwright
 import aiohttp
+from playwright.async_api import (
+    Browser,
+    BrowserContext,
+    Page,
+    TimeoutError as PlaywrightTimeoutError,
+    async_playwright,
+)
 
-main_page = "http://cnu.cc"
-login_page = "http://www.cnu.cc/login"
-fav_page = "http://www.cnu.cc/users/favorites"
-fav_subpage = "http://www.cnu.cc/users/favorites?page=1"
-wechat_login = "http://www.cnu.cc/auth/wechat-login/%7BisLogin%7D"
+logger = logging.getLogger("cnu")
 
-cookie_file = "auth_storage.json"
+# --------------------------------------------------------------------------- #
+# 常量与配置
+# --------------------------------------------------------------------------- #
 
-desktop_path = os.path.join(os.path.expanduser('~'), 'Desktop', 'CNU')
-download_path = "./CNU_Download"
+SITE_BASE = "http://www.cnu.cc/"
+MAIN_PAGE = "http://cnu.cc"
+WECHAT_LOGIN_URL = "http://www.cnu.cc/auth/wechat-login/%7BisLogin%7D"
+FAVORITES_URL = SITE_BASE + "users/favorites?page={page}"
+IMG_OSS_BASE = "http://imgoss.cnu.cc"
 
-async def login(p):
-    browser = await p.chromium.launch(headless=True)
+COOKIE_FILE = Path("auth_storage.json")        # 登录态缓存,首次扫码成功后自动生成
+DEFAULT_DOWNLOAD_DIR = Path("./CNU_Download")  # 默认图片保存目录
 
-    if os.path.exists(cookie_file):
-        context = await browser.new_context(locale="zh-CN", storage_state=cookie_file)
-        print("✅ 已加载保存的 Cookie 登录状态")
-    else:
-        context = await browser.new_context(locale="zh-CN")
-        print("🚫 未找到 Cookie，请扫码登录")
+USER_NAV_SELECTOR = "#userNav"                 # 登录后才会出现的元素
+LOGIN_CHECK_TIMEOUT_MS = 10_000                # Cookie 有效性检查等待时间
+QR_SCAN_TIMEOUT_MS = 120_000                   # 扫码登录最长等待时间
+CONTENT_TIMEOUT_MS = 10_000                    # 页面元素等待时间
 
-    page = await context.new_page()
-    await page.goto(main_page)
+DOWNLOAD_RETRIES = 3                           # 单张图片下载重试次数
+HTTP_TOTAL_TIMEOUT_S = 300                     # aiohttp 整体超时(秒)
+HTTP_CONNECT_TIMEOUT_S = 15                    # aiohttp 连接超时(秒)
+
+_ILLEGAL_FILENAME_CHARS = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+_KNOWN_IMAGE_EXT = re.compile(r"\.[a-z0-9]{1,5}", re.IGNORECASE)
+
+
+class ImageDownloadError(Exception):
+    """图片下载失败(HTTP 状态异常或空响应)。"""
+
+
+@dataclass(frozen=True)
+class Post:
+    """收藏列表中的单个作品条目。"""
+
+    title: str
+    url: str
+
+
+@dataclass
+class Stats:
+    """一次运行的下载统计。"""
+
+    posts_total: int = 0
+    posts_failed: int = 0
+    images_downloaded: int = 0
+    images_skipped: int = 0
+    images_failed: int = 0
+
+
+# --------------------------------------------------------------------------- #
+# 工具函数
+# --------------------------------------------------------------------------- #
+
+def sanitize_dirname(name: str, max_length: int = 80) -> str:
+    """把作品标题转换为安全的目录名,非法字符一律替换为下划线。"""
+    cleaned = _ILLEGAL_FILENAME_CHARS.sub("_", (name or "").strip())
+    return cleaned[:max_length].rstrip(" .") or "untitled"
+
+
+def build_img_url(img_path: str) -> str:
+    """根据 imgs_json 中的相对路径拼接 OSS 原图 URL。"""
+    return f"{IMG_OSS_BASE}/{img_path.lstrip('/')}?x-oss-process=style/content"
+
+
+def image_extension(img_path: str) -> str:
+    """提取文件扩展名(忽略查询参数),无法识别时回退为 .jpg。"""
+    suffix = Path(urlparse(img_path).path).suffix.lower()
+    return suffix if _KNOWN_IMAGE_EXT.fullmatch(suffix) else ".jpg"
+
+
+def create_http_session() -> aiohttp.ClientSession:
+    """创建下载专用的 HTTP 会话,整个运行期间复用(连接复用,优于每作品新建)。"""
+    timeout = aiohttp.ClientTimeout(
+        total=HTTP_TOTAL_TIMEOUT_S, connect=HTTP_CONNECT_TIMEOUT_S
+    )
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        ),
+        "Referer": SITE_BASE,
+    }
+    return aiohttp.ClientSession(timeout=timeout, headers=headers)
+
+
+# --------------------------------------------------------------------------- #
+# 登录
+# --------------------------------------------------------------------------- #
+
+async def _wait_logged_in(page: Page, timeout_ms: int) -> bool:
+    try:
+        await page.wait_for_selector(
+            USER_NAV_SELECTOR, timeout=timeout_ms, state="visible"
+        )
+        return True
+    except PlaywrightTimeoutError:
+        return False
+
+
+async def open_context(browser: Browser) -> BrowserContext:
+    """创建浏览器上下文,存在已保存的 Cookie 时自动复用。"""
+    if COOKIE_FILE.exists():
+        logger.info("已加载保存的 Cookie 登录状态")
+        return await browser.new_context(
+            locale="zh-CN", storage_state=str(COOKIE_FILE)
+        )
+
+    logger.info("未找到 Cookie,需要扫码登录(浏览器窗口将保持可见)")
+    return await browser.new_context(locale="zh-CN")
+
+
+async def ensure_login(context: BrowserContext, page: Page) -> bool:
+    """校验登录态;无效时引导扫码,成功后持久化新 Cookie。"""
+    await page.goto(MAIN_PAGE, wait_until="domcontentloaded")
+
+    if await _wait_logged_in(page, LOGIN_CHECK_TIMEOUT_MS):
+        logger.info("已登录(Cookie 有效)")
+        return True
+
+    logger.warning("Cookie 无效或未登录,进入扫码登录流程..")
+    await page.goto(WECHAT_LOGIN_URL, wait_until="domcontentloaded")
+
+    if not await _wait_logged_in(page, QR_SCAN_TIMEOUT_MS):
+        logger.error("登录超时,未能完成扫码")
+        return False
+
+    logger.info("登录成功,保存 Cookie..")
+    await context.storage_state(path=str(COOKIE_FILE))
+    return True
+
+
+# --------------------------------------------------------------------------- #
+# 收藏列表抓取
+# --------------------------------------------------------------------------- #
+
+_POSTS_JS = """() => Array.from(
+    document.querySelectorAll('.work-thumbnail a.thumbnail'),
+    (a) => ({
+        title: (a.querySelector('.title')?.textContent ?? '').trim(),
+        href: a.getAttribute('href') ?? '',
+    }),
+)"""
+
+_MAX_PAGE_JS = """() => {
+    const pages = Array.from(document.querySelectorAll('.pagination a[href*="page="]'))
+        .map((a) => {
+            try { return Number(new URL(a.href).searchParams.get('page')); }
+            catch { return NaN; }
+        })
+        .filter(Number.isFinite);
+    return pages.length ? Math.max(...pages) : 1;
+}"""
+
+
+async def extract_posts(page: Page) -> list[Post]:
+    """一次性提取当前页全部作品链接(单次 DOM 往返,替代逐项查询)。"""
+    try:
+        await page.wait_for_selector(".work-thumbnail", timeout=CONTENT_TIMEOUT_MS)
+    except PlaywrightTimeoutError:
+        logger.warning("本页未发现收藏作品,跳过")
+        return []
+
+    raw_items = await page.evaluate(_POSTS_JS)
+    posts: list[Post] = []
+    for item in raw_items:
+        href = (item.get("href") or "").strip()
+        if not href or href == "#":
+            continue
+        title = (item.get("title") or "").strip() or "(无标题)"
+        posts.append(Post(title=title, url=urljoin(SITE_BASE, href)))
+
+    logger.info("本页共有 %d 个收藏作品", len(posts))
+    return posts
+
+
+async def get_total_pages(page: Page) -> int:
+    """从分页控件解析最大页码(取所有 ?page= 链接的最大值,不依赖 li 数量启发式)。"""
+    try:
+        await page.wait_for_selector("ul.pagination", timeout=CONTENT_TIMEOUT_MS)
+    except PlaywrightTimeoutError:
+        logger.warning("未找到分页控件,按单页处理")
+        return 1
+
+    total = int(await page.evaluate(_MAX_PAGE_JS))
+    return max(total, 1)
+
+
+# --------------------------------------------------------------------------- #
+# 图片下载
+# --------------------------------------------------------------------------- #
+
+_IMGS_JSON_JS = "document.getElementById('imgs_json')?.innerText ?? null"
+
+
+async def fetch_post_images(page: Page, post_url: str) -> list[str]:
+    """打开作品页并返回原图相对路径列表;无数据时返回空列表。"""
+    await page.goto(post_url, wait_until="domcontentloaded")
+
+    img_json = await page.evaluate(_IMGS_JSON_JS)
+    if img_json is None:
+        # imgs_json 可能依赖懒加载:滚动触发一次后短暂等待,替代固定 sleep(2)
+        logger.debug("imgs_json 尚未出现,滚动页面触发懒加载..")
+        await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+        try:
+            await page.wait_for_function(
+                "() => !!document.getElementById('imgs_json')", timeout=5_000
+            )
+            img_json = await page.evaluate(_IMGS_JSON_JS)
+        except PlaywrightTimeoutError:
+            logger.warning("无法找到图片 JSON 数据,跳过该作品")
+            return []
 
     try:
-        await page.wait_for_selector("#userNav", timeout=10000, state="visible")
-    except:
-        print("🔒 Cookie 无效或未登录，进入扫码登录流程..")
-        await page.goto(wechat_login)
+        entries = json.loads(img_json) if img_json else []
+    except (json.JSONDecodeError, TypeError) as exc:
+        logger.error("JSON 解码失败: %s", exc)
+        return []
+
+    return [e["img"] for e in entries if isinstance(e, dict) and e.get("img")]
+
+
+async def download_one(
+    session: aiohttp.ClientSession,
+    semaphore: asyncio.Semaphore,
+    img_url: str,
+    dest: Path,
+) -> str:
+    """下载单张图片(带重试与退避);返回 'downloaded' / 'skipped' / 'failed'。"""
+    if dest.exists() and dest.stat().st_size > 0:
+        return "skipped"
+
+    tmp = dest.with_name(dest.name + ".part")
+    for attempt in range(1, DOWNLOAD_RETRIES + 1):
+        try:
+            async with semaphore:
+                async with session.get(img_url) as resp:
+                    if resp.status != 200:
+                        raise ImageDownloadError(f"HTTP {resp.status}")
+                    data = await resp.read()
+                    if not data:
+                        raise ImageDownloadError("空响应")
+
+            # 先写 .part,成功后原子改名;半成品文件不会被误认为已完成
+            tmp.write_bytes(data)
+            os.replace(tmp, dest)
+            return "downloaded"
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ImageDownloadError) as exc:
+            if attempt < DOWNLOAD_RETRIES:
+                logger.warning(
+                    "下载失败,稍后重试(%d/%d): %s - %s",
+                    attempt, DOWNLOAD_RETRIES, img_url, exc,
+                )
+                await asyncio.sleep(min(2 ** (attempt - 1), 8))
+            else:
+                logger.error("多次尝试后仍失败,放弃: %s (%s)", img_url, exc)
+                tmp.unlink(missing_ok=True)
+                return "failed"
+
+    return "failed"  # 防御性兜底,正常不会到达
+
+
+async def process_post(
+    page: Page,
+    session: aiohttp.ClientSession,
+    post: Post,
+    download_dir: Path,
+    semaphore: asyncio.Semaphore,
+) -> Counter:
+    """下载单个作品的全部图片(作品内并发),返回该作品的结果统计。"""
+    logger.info("开始处理: %s - %s", post.title, post.url)
+
+    img_paths = await fetch_post_images(page, post.url)
+    if not img_paths:
+        return Counter()
+
+    save_path = download_dir / sanitize_dirname(post.title)
+    save_path.mkdir(parents=True, exist_ok=True)
+
+    results = await asyncio.gather(*(
+        download_one(
+            session, semaphore, build_img_url(p),
+            save_path / f"{idx + 1}{image_extension(p)}",
+        )
+        for idx, p in enumerate(img_paths)
+    ))
+    counts: Counter = Counter(results)
+    logger.info(
+        "完成: %s (下载 %d,跳过 %d,失败 %d)",
+        post.title, counts["downloaded"], counts["skipped"], counts["failed"],
+    )
+    return counts
+
+
+async def process_favorites(
+    page: Page,
+    session: aiohttp.ClientSession,
+    download_dir: Path,
+    concurrency: int,
+) -> Stats:
+    """遍历全部收藏分页,逐个作品下载图片。"""
+    stats = Stats()
+    semaphore = asyncio.Semaphore(concurrency)
+
+    logger.info("正在获取收藏列表..")
+    await page.goto(FAVORITES_URL.format(page=1), wait_until="domcontentloaded")
+    total_pages = await get_total_pages(page)
+    logger.info("收藏夹共有 %d 页", total_pages)
+
+    for page_num in range(1, total_pages + 1):
+        if page_num > 1:
+            url = FAVORITES_URL.format(page=page_num)
+            logger.info("正在访问第 %d/%d 页: %s", page_num, total_pages, url)
+            await page.goto(url, wait_until="domcontentloaded")
 
         try:
-            await page.wait_for_selector("#userNav", timeout=120000, state="visible")
-            print("✅ 登录成功！保存 Cookie...")
-            await context.storage_state(path=cookie_file)
-            await page.click("#userNav")
-        except TimeoutError:
-            print("❌ 登录超时，未能完成扫码")
-            await browser.close()
-            return None, None
-    else:
-        print("✅ 已登录")
+            posts = await extract_posts(page)
+        except Exception:  # noqa: BLE001 - 单页失败不应中断整个任务
+            logger.exception("解析收藏第 %d 页失败,跳过该页", page_num)
+            continue
 
-    return context, page
-
-
-async def extract_posts(page):
-    await page.wait_for_selector(".work-thumbnail", timeout=10000)
-    items = page.locator(".work-thumbnail")
-    count = await items.count()
-    print(f"✅ 本页共有 {count} 个收藏作品")
-
-    results = []
-
-    for i in range(count):
-        item = items.nth(i).locator("a.thumbnail")
-        href = await item.get_attribute("href")
-        title = await item.locator(".title").text_content()
-        results.append({
-            "title": title.strip() if title else "(无标题)",
-            "url": href.strip() if href else "#"
-        })
-
-    return results
-
-
-async def get_total_pages(page):
-    await page.wait_for_selector("ul.pagination", timeout=10000)
-    li_count = await page.locator(".pagination > li").count()
-    page_count = li_count - 2
-
-    return page_count
-
-async def save_images_from_posts(page, post_url, title):
-    print(f"\n📥 开始处理：{title} - {post_url}")
-    await page.goto(post_url)
-
-    await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-    await asyncio.sleep(2)
-
-    img_json = await page.evaluate("document.getElementById('imgs_json')?.innerText")
-    if not img_json:
-        print("⚠️ 无法找到图片 JSON 数据，跳过..")
-        return
-
-    try:
-        img_list = json.loads(img_json)
-    except Exception as e:
-        print(f"❌ JSON 解码失败: {e}")
-        return
-
-    # save_path = os.path.join(desktop_path, title)
-    save_path = os.path.join(download_path, title)
-    # print(save_path)
-
-    if os.path.exists(save_path):
-        print(f"🪼 {save_path} 已存在.")
-        return
-
-    os.makedirs(save_path, exist_ok=True)
-
-    async with aiohttp.ClientSession() as session:
-        for idx, img in enumerate(img_list):
-            img_path = img.get("img")
-            if not img_path:
-                print(f"skipping {idx}")
-                continue
-            img_url = f"http://imgoss.cnu.cc/{img_path}?x-oss-process=style/content"
-            ext = os.path.splitext(img_path)[-1].split("?")[0] or ".jpg"
-            file_name = os.path.join(save_path, f"{idx + 1}{ext}")
-
+        for post in posts:
+            stats.posts_total += 1
             try:
-                async with session.get(img_url) as resp:
-                    if resp.status == 200:
-                        with open(file_name, 'wb') as f:
-                            f.write(await resp.read())
-                        print(f"✅ 已保存：{file_name}")
-                    else:
-                        print(f"❌ 图片请求失败: {img_url}")
-            except Exception as e:
-                print(f"❌ 下载异常: {e}")
+                counts = await process_post(
+                    page, session, post, download_dir, semaphore
+                )
+            except Exception:  # noqa: BLE001 - 单个作品失败不应中断整个任务
+                stats.posts_failed += 1
+                logger.exception("处理作品失败: %s", post.url)
+                continue
 
-        print(f"🎉 完成：{title}")
+            stats.images_downloaded += counts["downloaded"]
+            stats.images_skipped += counts["skipped"]
+            stats.images_failed += counts["failed"]
 
-
-async def process_fav(page):
-    await page.click("#userNav")
-    print("🔄 正在获取收藏列表..")
-    await page.locator("#favLi").click(timeout=10000)
-
-    page_count = await get_total_pages(page)
-    print(f"✅ 收藏夹共有 {page_count} 页")
-
-    for page_num in range(1, page_count+1):
-        url = f"http://www.cnu.cc/users/favorites?page={page_num}"
-        print(f"🔄 正在访问第 {page_num} 页: {url}")
-        await page.goto(url)
-        posts_list = await extract_posts(page)
-        for post in posts_list:
-            # print(post)
-            post_title = post["title".replace("/", "_").replace("\\", "_")]
-            post_url = post["url"]
-
-            if not post_url.startswith("http"):
-                post_url = "http://www.cnu.cc" + post_url
-            await save_images_from_posts(page, post_url, post_title)
-
-            # exit(0)
+    return stats
 
 
-async def main():
-    async with async_playwright() as p:
-        context, page = await login(p)
-        # sys.exit(1)
-        if context and page:
-            await process_fav(page)
-
-            print("\n🍀 测试结束")
-
-            await asyncio.Event().wait()  # 保持窗口打开
+def log_summary(stats: Stats) -> None:
+    logger.info(
+        "全部完成: 作品 %d 个 (失败 %d);图片 下载 %d / 跳过 %d / 失败 %d",
+        stats.posts_total, stats.posts_failed,
+        stats.images_downloaded, stats.images_skipped, stats.images_failed,
+    )
 
 
-asyncio.run(main())
+# --------------------------------------------------------------------------- #
+# 入口
+# --------------------------------------------------------------------------- #
+
+async def run(args: argparse.Namespace) -> int:
+    download_dir = args.download_dir.expanduser()
+
+    # 扫码登录需要可见窗口:无 Cookie 时自动启用有头模式
+    headful = args.headful or not COOKIE_FILE.exists()
+
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(headless=not headful)
+        try:
+            context = await open_context(browser)
+            page = await context.new_page()
+
+            if not await ensure_login(context, page):
+                return 1
+
+            session = create_http_session()
+            try:
+                stats = await process_favorites(
+                    page, session, download_dir, max(1, args.concurrency)
+                )
+            finally:
+                await session.close()
+        finally:
+            await browser.close()
+
+    log_summary(stats)
+    return 0
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="批量下载 CNU (cnu.cc) 收藏夹中的作品图片"
+    )
+    parser.add_argument(
+        "--download-dir", type=Path, default=DEFAULT_DOWNLOAD_DIR,
+        help="图片保存目录,支持 ~ (默认: %(default)s)",
+    )
+    parser.add_argument(
+        "--concurrency", type=int, default=6,
+        help="单个作品内的最大并发下载数 (默认: %(default)s)",
+    )
+    parser.add_argument(
+        "--headful", action="store_true", help="强制显示浏览器窗口(调试用)"
+    )
+    return parser.parse_args(argv)
+
+
+def main() -> int:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)-8s %(message)s",
+        datefmt="%H:%M:%S",
+    )
+    try:
+        return asyncio.run(run(parse_args()))
+    except KeyboardInterrupt:
+        logger.info("已手动中断")
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
